@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-BASE_URL="${MEX_BASE_URL:-https://7mex.ai}"
+BASE_URL="${MEX_GATEWAY:-${MEX_BASE_URL:-https://7mex.ai}}"
+BASE_URL="${BASE_URL%/}"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 

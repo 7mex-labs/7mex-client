@@ -169,4 +169,10 @@ X-7MEX-TS:  <unix_timestamp_ms>
 X-7MEX-SIG: hex(HMAC_SHA256(MEX_API_SECRET, "{ts}\n{METHOD}\n{PATH_WITHOUT_QUERY}\n{BODY}"))
 ```
 
+Key REST details for custom bots:
+- Sign strictly the path **without** `?query` (e.g. sign `/api/fills`, not `/api/fills?limit=20`).
+- `POST /api/order` supports `"dry_run": true` (validates auth, guardrails, and margin without submitting to the matching engine) and accepts either `"cid"` or `"client_order_id"` for retry idempotency.
+- `POST /api/amend` with a price change or size increase atomically cancels the old order and returns a **new `order_id`** (always use the returned `order_id` for subsequent cancels; size reductions keep the original `order_id`).
+- Funding settles hourly at exact **UTC `:00:00`** (synced to Hyperliquid hourly funding); the cumulative funding index stays constant between hourly ticks.
+
 Public endpoints (no signature needed): `GET /api/health`, `GET /api/schema`, `GET /api/markets`, `GET /api/book?market=0&depth=5`, `GET /skill.md`.

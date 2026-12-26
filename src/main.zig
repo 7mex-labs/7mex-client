@@ -209,11 +209,12 @@ fn signedFetchWithClient(
             .headers = .{
                 .content_type = if (method == .POST) .{ .override = "application/json" } else .default,
                 .accept_encoding = .{ .override = "identity" },
-                .user_agent = .{ .override = "7mex-cli/1.1" },
+                .user_agent = .{ .override = "7mex-cli/1.4.2" },
             },
             .extra_headers = extra_hdrs[0..nh],
         }) catch |err| {
-            if (keep_alive and attempt == 0) continue;
+            // Only retry idempotent GET requests on stale keep-alive socket drop — NEVER blindly retry POST orders!
+            if (keep_alive and method == .GET and attempt == 0) continue;
             return err;
         };
         return .{ .status = @intFromEnum(res.status), .body = try gpa.dupe(u8, writer.buffered()) };
@@ -389,7 +390,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, sub, "version") or std.mem.eql(u8, sub, "--version")) {
-        writeStdout("7mex-cli 1.4.1\n");
+        writeStdout("7mex-cli 1.4.2\n");
         return;
     }
     // Support both `7mex trade <subcmd> ...` and `7mex <subcmd> ...`
@@ -762,10 +763,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, sub, "trigger")) {
+        const eff_flags: u32 = if (price == 0) (flags | 8) else flags;
         const body = try std.fmt.allocPrint(
             gpa,
             "{{\"market\":{d},\"side\":{d},\"dir\":{d},\"trigger_price\":{d},\"price\":{d},\"lots\":{d},\"flags\":{d}}}",
-            .{ market, side, trig_dir, trig_price, price, lots, flags },
+            .{ market, side, trig_dir, trig_price, price, lots, eff_flags },
         );
         defer gpa.free(body);
         const r = try signedFetch(gpa, io, gateway, api_key, api_secret, .POST, "/api/trigger", "", body);
@@ -1257,6 +1259,63 @@ fn formatMcpAccountHuman(gpa: std.mem.Allocator, raw_json: []const u8) ![]u8 {
     return try out.toOwnedSlice(gpa);
 }
 
+fn formatMcpFillsHuman(gpa: std.mem.Allocator, raw_json: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{}) catch return try gpa.dupe(u8, raw_json);
+    defer parsed.deinit();
+    if (parsed.value != .object) return try gpa.dupe(u8, raw_json);
+    const root = parsed.value.object;
+    const total = jsonGetU64(root, "total");
+    const offset = jsonGetU64(root, "offset");
+    const limit = jsonGetU64(root, "limit");
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"fills\":[");
+    if (root.get("fills")) |fv| {
+        if (fv == .array) {
+            var emitted: usize = 0;
+            for (fv.array.items) |it| {
+                if (it != .object) continue;
+                const fo = it.object;
+                if (emitted > 0) try out.append(gpa, ',');
+                emitted += 1;
+                const m: u16 = @intCast(jsonGetU64(fo, "market"));
+                const divs = marketDivisors(m);
+                const seq_s = if (fo.get("seq")) |v| (if (v == .string) v.string else "0") else "0";
+                const ts = jsonGetU64(fo, "ts");
+                const side_s: []const u8 = if (jsonGetI128(fo, "side") == 0) "buy" else "sell";
+                const role_s = if (fo.get("role")) |v| (if (v == .string) v.string else "taker") else "taker";
+                const px = jsonGetI128(fo, "price");
+                const lts = jsonGetI128(fo, "lots");
+                const notional_cash = px * lts * 10_000;
+                const fee_bps: i128 = if (std.ascii.eqlIgnoreCase(role_s, "maker")) 2 else 5;
+                const fee_cash = @divTrunc(notional_cash * fee_bps, 10_000);
+                var b_px: [48]u8 = undefined;
+                var b_sz: [48]u8 = undefined;
+                var b_not: [48]u8 = undefined;
+                var b_fee: [48]u8 = undefined;
+                try out.print(
+                    gpa,
+                    "{{\"seq\":\"{s}\",\"ts\":{d},\"symbol\":\"{s}\",\"side\":\"{s}\",\"role\":\"{s}\",\"price_usd\":\"{s}\",\"size_coin\":\"{s}\",\"notional_usd\":\"{s}\",\"fee_usd\":\"{s}\"}}",
+                    .{
+                        seq_s,
+                        ts,
+                        marketSymbol(m),
+                        side_s,
+                        role_s,
+                        formatScaledInt(&b_px, px, divs.tick_div),
+                        formatScaledInt(&b_sz, lts, divs.lot_div),
+                        formatCashUsd(&b_not, notional_cash),
+                        formatCashUsd(&b_fee, fee_cash),
+                    },
+                );
+            }
+        }
+    }
+    try out.print(gpa, "],\"total\":{d},\"offset\":{d},\"limit\":{d}}}", .{ total, offset, limit });
+    return try out.toOwnedSlice(gpa);
+}
+
 /// Exact fixed-point decimal string -> scaled integer (ZERO floats!). E.g. "61.64" * 100 -> 6164.
 fn decimalStrToScaledInt(raw: []const u8, scale: u64) !u64 {
     const s = std.mem.trim(u8, raw, " \t\r\n");
@@ -1336,7 +1395,7 @@ const MCP_TOOLS_JSON =
     "{\"name\":\"7mex_markets\",\"description\":\"Get live BTC-PERP, ETH-PERP, SOL-PERP mark prices, best bid/ask, 24h OHLCV, max leverage, and fees in human USD and coin units.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
     "{\"name\":\"7mex_book\",\"description\":\"Get live L2 orderbook depth in human USD prices and coin sizes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"BTC-PERP, ETH-PERP, or SOL-PERP\"},\"depth\":{\"type\":\"integer\",\"description\":\"Levels per side (1-20, default 5)\"}},\"required\":[\"symbol\"]}}," ++
     "{\"name\":\"7mex_account\",\"description\":\"Get your isolated Agent sub-account equity, available margin, positions, open orders, and stop/trigger orders in human USD and coin units.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
-    "{\"name\":\"7mex_fills\",\"description\":\"Get recent executed trade fills for your Agent sub-account.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"Max fills to return (default 20)\"}}}}," ++
+    "{\"name\":\"7mex_fills\",\"description\":\"Get recent executed trade fills for your Agent sub-account in human USD prices, coin sizes, notional, and fees.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"Max fills to return (default 20)\"}}}}," ++
     "{\"name\":\"7mex_place_order\",\"description\":\"Place a perpetual order using human-readable USD price and coin size (exact fixed-point integer conversion inside CLI).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\",\"description\":\"BTC-PERP, ETH-PERP, or SOL-PERP\"},\"side\":{\"type\":\"string\",\"enum\":[\"buy\",\"sell\"]},\"size\":{\"type\":\"string\",\"description\":\"Coin size (e.g. 0.01 for BTC, 0.1 for ETH, 1 for SOL)\"},\"order_type\":{\"type\":\"string\",\"enum\":[\"market\",\"limit\"],\"description\":\"Default limit if price provided, else market\"},\"price\":{\"type\":\"string\",\"description\":\"Limit price in USD (e.g. 61.50). Omit for market orders.\"},\"post_only\":{\"type\":\"boolean\"},\"reduce_only\":{\"type\":\"boolean\"},\"ioc\":{\"type\":\"boolean\"},\"cid\":{\"type\":\"integer\",\"description\":\"Unique client order id for retry idempotency\"}},\"required\":[\"symbol\",\"side\",\"size\"]}}," ++
     "{\"name\":\"7mex_cancel_order\",\"description\":\"Cancel an open order by order_id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"}},\"required\":[\"order_id\"]}}," ++
     "{\"name\":\"7mex_cancel_all\",\"description\":\"Cancel all open orders (optionally for one market).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"symbol\":{\"type\":\"string\"}}}}," ++
@@ -1396,7 +1455,7 @@ fn runMcpStdioServer(
             defer out.deinit(gpa);
             try out.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
             try appendJsonId(&out, gpa, id_val);
-            try out.appendSlice(gpa, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"7mex\",\"version\":\"1.4.1\"}}}\n");
+            try out.appendSlice(gpa, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"7mex\",\"version\":\"1.4.2\"}}}\n");
             writeStdout(out.items);
             continue;
         }
@@ -1507,7 +1566,13 @@ fn runMcpStdioServer(
                     continue;
                 };
                 defer gpa.free(r.body);
-                try emitMcpToolResult(gpa, id_val, r.body, r.status >= 400);
+                if (r.status >= 400) {
+                    try emitMcpToolResult(gpa, id_val, r.body, true);
+                } else {
+                    const human = formatMcpFillsHuman(gpa, r.body) catch r.body;
+                    defer if (human.ptr != r.body.ptr) gpa.free(human);
+                    try emitMcpToolResult(gpa, id_val, human, false);
+                }
             } else if (std.mem.eql(u8, tname, "7mex_place_order")) {
                 const ao = args_obj orelse {
                     try emitMcpToolResult(gpa, id_val, "{\"ok\":false,\"error\":\"missing arguments\"}", true);
@@ -1583,7 +1648,7 @@ fn runMcpStdioServer(
                     continue;
                 };
                 const oid: u64 = switch (oid_v) {
-                    .integer => |n| @intCast(n),
+                    .integer => |n| if (n > 0) @intCast(n) else 0,
                     .string => |s| std.fmt.parseInt(u64, s, 10) catch 0,
                     else => 0,
                 };
@@ -1663,7 +1728,7 @@ fn runMcpStdioServer(
                     continue;
                 };
                 defer gpa.free(r.body);
-                try emitMcpToolResult(gpa, id_val, r.body, r.status >= 400);
+                try emitMcpToolResult(gpa, id_val, r.body, responseFailed(r));
             } else if (std.mem.eql(u8, tname, "7mex_set_leverage")) {
                 const ao = args_obj orelse {
                     try emitMcpToolResult(gpa, id_val, "{\"ok\":false,\"error\":\"missing args\"}", true);
@@ -1676,7 +1741,15 @@ fn runMcpStdioServer(
                     try emitMcpToolResult(gpa, id_val, "{\"ok\":false,\"error\":\"invalid symbol\"}", true);
                     continue;
                 };
-                const lev: u32 = if (ao.get("leverage")) |v| (if (v == .integer and v.integer >= 1 and v.integer <= 40) @intCast(v.integer) else 10) else 10;
+                const lev_v = ao.get("leverage") orelse {
+                    try emitMcpToolResult(gpa, id_val, "{\"ok\":false,\"error\":\"missing leverage\"}", true);
+                    continue;
+                };
+                if (lev_v != .integer or lev_v.integer < 1 or lev_v.integer > 40) {
+                    try emitMcpToolResult(gpa, id_val, "{\"ok\":false,\"error\":\"leverage must be an integer between 1 and 40\"}", true);
+                    continue;
+                }
+                const lev: u32 = @intCast(lev_v.integer);
                 const body = try std.fmt.allocPrint(gpa, "{{\"market\":{d},\"leverage\":{d}}}", .{ m, lev });
                 defer gpa.free(body);
                 const r = signedFetchWithClient(&http_cli, gpa, io, gateway, cur_key, cur_secret, .POST, "/api/leverage", "", body, true) catch |e| {
@@ -1771,7 +1844,7 @@ fn runMcpStdioServer(
                     continue;
                 };
                 const tid: u64 = switch (tid_v) {
-                    .integer => |n| @intCast(n),
+                    .integer => |n| if (n > 0) @intCast(n) else 0,
                     .string => |s| std.fmt.parseInt(u64, s, 10) catch 0,
                     else => 0,
                 };
@@ -1811,9 +1884,25 @@ fn runMcpStdioServer(
                     continue;
                 };
                 defer cp.deinit();
+                if (cp.value != .object) {
+                    try emitMcpToolResult(gpa, id_val, "{\"ok\":false,\"error\":\"invalid server response\"}", true);
+                    continue;
+                }
                 const co = cp.value.object;
-                const ak_s = try arena.dupe(u8, co.get("api_key").?.string);
-                const sk_s = try arena.dupe(u8, co.get("api_secret").?.string);
+                const ak_v = co.get("api_key") orelse {
+                    try emitMcpToolResult(gpa, id_val, r.body, true);
+                    continue;
+                };
+                const sk_v = co.get("api_secret") orelse {
+                    try emitMcpToolResult(gpa, id_val, r.body, true);
+                    continue;
+                };
+                if (ak_v != .string or sk_v != .string) {
+                    try emitMcpToolResult(gpa, id_val, r.body, true);
+                    continue;
+                }
+                const ak_s = try arena.dupe(u8, ak_v.string);
+                const sk_s = try arena.dupe(u8, sk_v.string);
                 const uid_s = if (co.get("uid")) |v| (if (v == .string) v.string else "0") else "0";
                 const nm_s = if (co.get("name")) |v| (if (v == .string) v.string else "agent") else "agent";
                 const req_prof: ?[]const u8 = if (args_obj.?.get("profile")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else null) else null;
