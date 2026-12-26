@@ -159,6 +159,571 @@ fn responseFailed(r: HttpResp) bool {
     return r.status >= 400 or std.mem.indexOf(u8, r.body, "\"ok\":false") != null;
 }
 
+const ProxyScheme = enum { http, https, socks5 };
+
+const ParsedProxy = struct {
+    scheme: ProxyScheme,
+    host: []u8,
+    port: u16,
+    user: ?[]u8 = null,
+    pass: ?[]u8 = null,
+    basic_auth_hdr: ?[]u8 = null, // "Basic <b64>"
+
+    fn deinit(self: *ParsedProxy, gpa: std.mem.Allocator) void {
+        gpa.free(self.host);
+        if (self.user) |u| gpa.free(u);
+        if (self.pass) |p| gpa.free(p);
+        if (self.basic_auth_hdr) |b| gpa.free(b);
+    }
+};
+
+fn percentDecodeAlloc(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%' and i + 2 < raw.len) {
+            const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                try out.append(gpa, (hi.? << 4) | lo.?);
+                i += 3;
+                continue;
+            }
+        }
+        try out.append(gpa, raw[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(gpa);
+}
+
+fn hostMatchesNoProxy(target_host: []const u8) bool {
+    const raw = getEnvSlice("NO_PROXY") orelse getEnvSlice("no_proxy") orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        var pat = std.mem.trim(u8, part, " \t\r\n");
+        if (pat.len == 0) continue;
+        if (std.mem.eql(u8, pat, "*")) return true;
+        // Strip optional :port on IPv4/domain pattern
+        if (pat[0] != '[') {
+            if (std.mem.lastIndexOfScalar(u8, pat, ':')) |ci| pat = pat[0..ci];
+        }
+        if (pat.len > 0 and pat[0] == '.') pat = pat[1..];
+        if (pat.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(target_host, pat)) return true;
+        if (target_host.len > pat.len and
+            target_host[target_host.len - pat.len - 1] == '.' and
+            std.ascii.eqlIgnoreCase(target_host[target_host.len - pat.len ..], pat))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn resolveProxyEnv(is_https: bool, target_host: []const u8) ?[]const u8 {
+    if (hostMatchesNoProxy(target_host)) return null;
+    if (getEnvSlice("MEX_PROXY")) |p| return p;
+    if (is_https) {
+        return getEnvSlice("HTTPS_PROXY") orelse
+            getEnvSlice("https_proxy") orelse
+            getEnvSlice("ALL_PROXY") orelse
+            getEnvSlice("all_proxy") orelse
+            getEnvSlice("HTTP_PROXY") orelse
+            getEnvSlice("http_proxy");
+    } else {
+        return getEnvSlice("HTTP_PROXY") orelse
+            getEnvSlice("http_proxy") orelse
+            getEnvSlice("ALL_PROXY") orelse
+            getEnvSlice("all_proxy") orelse
+            getEnvSlice("HTTPS_PROXY") orelse
+            getEnvSlice("https_proxy");
+    }
+}
+
+fn parseProxyUrl(gpa: std.mem.Allocator, raw_in: []const u8) !ParsedProxy {
+    var s = std.mem.trim(u8, raw_in, " \t\r\n");
+    var scheme: ProxyScheme = .http;
+    var had_scheme = false;
+    if (std.mem.indexOf(u8, s, "://")) |si| {
+        const sc = s[0..si];
+        had_scheme = true;
+        if (std.ascii.eqlIgnoreCase(sc, "http")) {
+            scheme = .http;
+        } else if (std.ascii.eqlIgnoreCase(sc, "https")) {
+            scheme = .https;
+        } else if (std.ascii.eqlIgnoreCase(sc, "socks5") or std.ascii.eqlIgnoreCase(sc, "socks5h") or std.ascii.eqlIgnoreCase(sc, "socks")) {
+            scheme = .socks5;
+        } else {
+            return error.UnsupportedProxyScheme;
+        }
+        s = s[si + 3 ..];
+    }
+    if (std.mem.indexOfScalar(u8, s, '/')) |slash| s = s[0..slash];
+    if (s.len == 0) return error.InvalidProxyUrl;
+
+    var user_dec: ?[]u8 = null;
+    errdefer if (user_dec) |u| gpa.free(u);
+    var pass_dec: ?[]u8 = null;
+    errdefer if (pass_dec) |p| gpa.free(p);
+    var basic_hdr: ?[]u8 = null;
+    errdefer if (basic_hdr) |b| gpa.free(b);
+
+    var host_port = s;
+    if (std.mem.lastIndexOfScalar(u8, s, '@')) |at_idx| {
+        const userinfo = s[0..at_idx];
+        host_port = s[at_idx + 1 ..];
+        if (std.mem.indexOfScalar(u8, userinfo, ':')) |ci| {
+            user_dec = try percentDecodeAlloc(gpa, userinfo[0..ci]);
+            pass_dec = try percentDecodeAlloc(gpa, userinfo[ci + 1 ..]);
+        } else {
+            user_dec = try percentDecodeAlloc(gpa, userinfo);
+            pass_dec = try gpa.dupe(u8, "");
+        }
+        const combined = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ user_dec.?, pass_dec.? });
+        defer gpa.free(combined);
+        const b64_len = std.base64.standard.Encoder.calcSize(combined.len);
+        const hdr_buf = try gpa.alloc(u8, "Basic ".len + b64_len);
+        @memcpy(hdr_buf[0.."Basic ".len], "Basic ");
+        _ = std.base64.standard.Encoder.encode(hdr_buf["Basic ".len..], combined);
+        basic_hdr = hdr_buf;
+    }
+
+    const def_port: u16 = switch (scheme) {
+        .socks5 => 1080,
+        .https => 443,
+        .http => if (had_scheme) 80 else 8080,
+    };
+
+    var host_slice: []const u8 = host_port;
+    var port: u16 = def_port;
+    if (host_port.len > 0 and host_port[0] == '[') {
+        const rb = std.mem.indexOfScalar(u8, host_port, ']') orelse return error.InvalidProxyUrl;
+        host_slice = host_port[1..rb];
+        if (rb + 1 < host_port.len and host_port[rb + 1] == ':') {
+            port = try std.fmt.parseInt(u16, host_port[rb + 2 ..], 10);
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, host_port, ':')) |ci| {
+        host_slice = host_port[0..ci];
+        if (ci + 1 < host_port.len) {
+            port = try std.fmt.parseInt(u16, host_port[ci + 1 ..], 10);
+        }
+    }
+    if (host_slice.len == 0) return error.InvalidProxyUrl;
+
+    return .{
+        .scheme = scheme,
+        .host = try gpa.dupe(u8, host_slice),
+        .port = port,
+        .user = user_dec,
+        .pass = pass_dec,
+        .basic_auth_hdr = basic_hdr,
+    };
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn loadCaBundleWithEnv(bundle: *std.crypto.Certificate.Bundle, gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp) void {
+    bundle.rescan(gpa, io, now) catch {};
+    const cert_envs = [_][:0]const u8{
+        "MEX_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    };
+    for (cert_envs) |env_name| {
+        if (getEnvSlice(env_name)) |p_raw| {
+            const p = std.mem.trim(u8, p_raw, " \t\r\n");
+            if (p.len == 0) continue;
+            if (std.Io.Dir.path.isAbsolute(p)) {
+                bundle.addCertsFromFilePathAbsolute(gpa, io, now, p) catch {};
+            } else {
+                bundle.addCertsFromFilePath(gpa, io, now, std.Io.Dir.cwd(), p) catch {};
+            }
+        }
+    }
+    if (getEnvSlice("SSL_CERT_DIR")) |d_raw| {
+        var it = std.mem.splitScalar(u8, d_raw, if (builtin.os.tag == .windows) ';' else ':');
+        while (it.next()) |seg| {
+            const d = std.mem.trim(u8, seg, " \t\r\n");
+            if (d.len > 0 and std.Io.Dir.path.isAbsolute(d)) {
+                bundle.addCertsFromDirPathAbsolute(gpa, io, now, d) catch {};
+            }
+        }
+    }
+}
+
+fn configureDirectClientCaFromEnv(http_cli: *std.http.Client, gpa: std.mem.Allocator, io: std.Io) void {
+    const has_custom_ca = getEnvSlice("MEX_CA_BUNDLE") != null or
+        getEnvSlice("SSL_CERT_FILE") != null or
+        getEnvSlice("CURL_CA_BUNDLE") != null or
+        getEnvSlice("REQUESTS_CA_BUNDLE") != null or
+        getEnvSlice("NODE_EXTRA_CA_CERTS") != null or
+        getEnvSlice("SSL_CERT_DIR") != null;
+    if (!has_custom_ca or http_cli.now != null) return;
+    const now = std.Io.Clock.real.now(io);
+    loadCaBundleWithEnv(&http_cli.ca_bundle, gpa, io, now);
+    http_cli.now = now;
+}
+
+fn readHttpHeadersUntilDoubleCrlf(gpa: std.mem.Allocator, r: *std.Io.Reader, max_bytes: usize) ![]u8 {
+    var hdr: std.ArrayList(u8) = .empty;
+    errdefer hdr.deinit(gpa);
+    while (hdr.items.len < max_bytes) {
+        const b = try r.takeByte();
+        try hdr.append(gpa, b);
+        const n = hdr.items.len;
+        if (n >= 4 and
+            hdr.items[n - 4] == '\r' and
+            hdr.items[n - 3] == '\n' and
+            hdr.items[n - 2] == '\r' and
+            hdr.items[n - 1] == '\n')
+        {
+            return try hdr.toOwnedSlice(gpa);
+        }
+    }
+    return error.HttpHeadersOversize;
+}
+
+fn parseHttpStatus(hdr_block: []const u8) !u16 {
+    const line_end = std.mem.indexOf(u8, hdr_block, "\r\n") orelse return error.HttpHeadersInvalid;
+    const status_line = hdr_block[0..line_end];
+    const sp1 = std.mem.indexOfScalar(u8, status_line, ' ') orelse return error.HttpHeadersInvalid;
+    const rest = std.mem.trimStart(u8, status_line[sp1 + 1 ..], " ");
+    if (rest.len < 3) return error.HttpHeadersInvalid;
+    return std.fmt.parseInt(u16, rest[0..3], 10) catch error.HttpHeadersInvalid;
+}
+
+fn readHttpResponseFromReader(gpa: std.mem.Allocator, r: *std.Io.Reader) !HttpResp {
+    var status: u16 = 0;
+    var hdr_bytes: []u8 = &.{};
+    defer if (hdr_bytes.len > 0) gpa.free(hdr_bytes);
+
+    // Skip any 1xx informational responses (e.g. 100 Continue)
+    while (true) {
+        const h = try readHttpHeadersUntilDoubleCrlf(gpa, r, 65536);
+        const st = parseHttpStatus(h) catch |e| {
+            gpa.free(h);
+            return e;
+        };
+        if (st >= 100 and st < 200 and st != 101) {
+            gpa.free(h);
+            continue;
+        }
+        status = st;
+        hdr_bytes = h;
+        break;
+    }
+
+    var is_chunked = false;
+    var content_len: ?usize = null;
+    var lines = std.mem.splitSequence(u8, hdr_bytes, "\r\n");
+    _ = lines.next(); // status line
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const k = std.mem.trim(u8, line[0..colon], " \t");
+        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(k, "Transfer-Encoding")) {
+            if (containsAsciiIgnoreCase(v, "chunked")) is_chunked = true;
+        } else if (std.ascii.eqlIgnoreCase(k, "Content-Length")) {
+            content_len = std.fmt.parseInt(usize, v, 10) catch null;
+        }
+    }
+
+    if (status == 204 or status == 304) {
+        return .{ .status = status, .body = try gpa.dupe(u8, "") };
+    }
+
+    if (is_chunked) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        while (true) {
+            var sz_line: [128]u8 = undefined;
+            var slen: usize = 0;
+            while (slen < sz_line.len) {
+                const b = try r.takeByte();
+                sz_line[slen] = b;
+                slen += 1;
+                if (slen >= 2 and sz_line[slen - 2] == '\r' and sz_line[slen - 1] == '\n') break;
+            }
+            var sz_str = std.mem.trim(u8, sz_line[0 .. slen -| 2], " \t");
+            if (std.mem.indexOfScalar(u8, sz_str, ';')) |semi| sz_str = std.mem.trim(u8, sz_str[0..semi], " \t");
+            if (sz_str.len == 0) continue;
+            const chunk_sz = try std.fmt.parseInt(usize, sz_str, 16);
+            if (chunk_sz == 0) {
+                // Consume trailing CRLF / trailers
+                while (true) {
+                    var tr_len: usize = 0;
+                    while (true) {
+                        const tb = r.takeByte() catch break;
+                        tr_len += 1;
+                        if (tb == '\n') break;
+                    }
+                    if (tr_len <= 2) break;
+                }
+                break;
+            }
+            if (out.items.len + chunk_sz > 16 * 1024 * 1024) return error.ResponseTooLarge;
+            const start = out.items.len;
+            try out.resize(gpa, start + chunk_sz);
+            try r.readSliceAll(out.items[start .. start + chunk_sz]);
+            // Consume chunk CRLF
+            _ = try r.takeByte();
+            _ = try r.takeByte();
+        }
+        return .{ .status = status, .body = try out.toOwnedSlice(gpa) };
+    }
+
+    if (content_len) |cl| {
+        if (cl > 16 * 1024 * 1024) return error.ResponseTooLarge;
+        const body_buf = try gpa.alloc(u8, cl);
+        errdefer gpa.free(body_buf);
+        if (cl > 0) try r.readSliceAll(body_buf);
+        return .{ .status = status, .body = body_buf };
+    }
+
+    // Fallback: read until EOF
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var scratch: [8192]u8 = undefined;
+    while (true) {
+        const n = r.readSliceShort(&scratch) catch |err| switch (err) {
+            error.ReadFailed => break,
+        };
+        if (n == 0) break;
+        if (out.items.len + n > 16 * 1024 * 1024) return error.ResponseTooLarge;
+        try out.appendSlice(gpa, scratch[0..n]);
+        if (n < scratch.len) break;
+    }
+    return .{ .status = status, .body = try out.toOwnedSlice(gpa) };
+}
+
+fn establishSocks5Tunnel(
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    proxy: ParsedProxy,
+    target_host: []const u8,
+    target_port: u16,
+) !void {
+    if (target_host.len == 0 or target_host.len > 255) return error.InvalidHostName;
+    const want_auth = proxy.user != null and proxy.user.?.len > 0;
+    if (want_auth) {
+        try w.writeAll(&[_]u8{ 0x05, 0x02, 0x00, 0x02 });
+    } else {
+        try w.writeAll(&[_]u8{ 0x05, 0x01, 0x00 });
+    }
+    try w.flush();
+
+    var greet_reply: [2]u8 = undefined;
+    try r.readSliceAll(&greet_reply);
+    if (greet_reply[0] != 0x05) return error.Socks5ProtocolError;
+    if (greet_reply[1] == 0x02) {
+        const u = proxy.user orelse "";
+        const p = proxy.pass orelse "";
+        if (u.len > 255 or p.len > 255) return error.Socks5AuthTooLong;
+        try w.writeByte(0x01);
+        try w.writeByte(@intCast(u.len));
+        try w.writeAll(u);
+        try w.writeByte(@intCast(p.len));
+        try w.writeAll(p);
+        try w.flush();
+        var auth_reply: [2]u8 = undefined;
+        try r.readSliceAll(&auth_reply);
+        if (auth_reply[1] != 0x00) return error.ProxyAuthRejected;
+    } else if (greet_reply[1] != 0x00) {
+        return error.ProxyAuthRequired;
+    }
+
+    // CONNECT via domain ATYP=0x03 (remote DNS resolution = socks5h, works inside isolated sandboxes without local DNS!)
+    try w.writeAll(&[_]u8{ 0x05, 0x01, 0x00, 0x03, @intCast(target_host.len) });
+    try w.writeAll(target_host);
+    var port_be: [2]u8 = undefined;
+    std.mem.writeInt(u16, &port_be, target_port, .big);
+    try w.writeAll(&port_be);
+    try w.flush();
+
+    var conn_hdr: [4]u8 = undefined;
+    try r.readSliceAll(&conn_hdr);
+    if (conn_hdr[0] != 0x05 or conn_hdr[1] != 0x00) return error.ProxyConnectFailed;
+    switch (conn_hdr[3]) {
+        0x01 => {
+            var skip4: [6]u8 = undefined;
+            try r.readSliceAll(&skip4);
+        },
+        0x04 => {
+            var skip16: [18]u8 = undefined;
+            try r.readSliceAll(&skip16);
+        },
+        0x03 => {
+            const dlen = try r.takeByte();
+            var skip_dom: [257]u8 = undefined;
+            try r.readSliceAll(skip_dom[0 .. @as(usize, dlen) + 2]);
+        },
+        else => return error.Socks5ProtocolError,
+    }
+}
+
+fn fetchViaProxy(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    proxy_raw: []const u8,
+    full_url: []const u8,
+    method: std.http.Method,
+    body: []const u8,
+    extra_hdrs: []const std.http.Header,
+) !HttpResp {
+    var proxy = try parseProxyUrl(gpa, proxy_raw);
+    defer proxy.deinit(gpa);
+
+    const uri = try std.Uri.parse(full_url);
+    const is_https = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const target_hn = try std.Io.net.HostName.fromUri(uri, &host_buf);
+    const target_host = target_hn.bytes;
+    const target_port: u16 = uri.port orelse (if (is_https) @as(u16, 443) else @as(u16, 80));
+
+    // Reconstruct exact request target (/path?query) from full_url
+    const scheme_sep = std.mem.indexOf(u8, full_url, "://") orelse return error.InvalidUrl;
+    const after_scheme = full_url[scheme_sep + 3 ..];
+    const path_query = if (std.mem.indexOfScalar(u8, after_scheme, '/')) |si| after_scheme[si..] else "/";
+    const m_str: []const u8 = if (method == .POST) "POST" else "GET";
+
+    const proxy_hn = try std.Io.net.HostName.init(proxy.host);
+    var stream = try proxy_hn.connect(io, proxy.port, .{ .mode = .stream });
+    defer stream.close(io);
+
+    const tls_min = std.crypto.tls.Client.min_buffer_len;
+    const sock_rbuf = try gpa.alloc(u8, tls_min + 8192);
+    defer gpa.free(sock_rbuf);
+    const sock_wbuf = try gpa.alloc(u8, tls_min);
+    defer gpa.free(sock_wbuf);
+
+    var sr = stream.reader(io, sock_rbuf);
+    var sw = stream.writer(io, sock_wbuf);
+
+    var req_buf: std.ArrayList(u8) = .empty;
+    defer req_buf.deinit(gpa);
+
+    if (!is_https and proxy.scheme == .http) {
+        // Plain HTTP through HTTP proxy: send absolute-form URI with Proxy-Authorization
+        try req_buf.print(gpa, "{s} {s} HTTP/1.1\r\n", .{ m_str, full_url });
+        if ((is_https and target_port != 443) or (!is_https and target_port != 80)) {
+            try req_buf.print(gpa, "Host: {s}:{d}\r\n", .{ target_host, target_port });
+        } else {
+            try req_buf.print(gpa, "Host: {s}\r\n", .{target_host});
+        }
+        if (proxy.basic_auth_hdr) |ba| {
+            try req_buf.print(gpa, "Proxy-Authorization: {s}\r\n", .{ba});
+        }
+        try req_buf.appendSlice(gpa, "User-Agent: 7mex-cli/1.4.3\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+        if (method == .POST) {
+            try req_buf.print(gpa, "Content-Type: application/json\r\nContent-Length: {d}\r\n", .{body.len});
+        }
+        for (extra_hdrs) |h| {
+            try req_buf.print(gpa, "{s}: {s}\r\n", .{ h.name, h.value });
+        }
+        try req_buf.appendSlice(gpa, "\r\n");
+        if (method == .POST and body.len > 0) try req_buf.appendSlice(gpa, body);
+
+        try sw.interface.writeAll(req_buf.items);
+        try sw.interface.flush();
+        return readHttpResponseFromReader(gpa, &sr.interface);
+    }
+
+    // Establish tunnel to target_host:target_port (via SOCKS5h or HTTP CONNECT)
+    if (proxy.scheme == .socks5) {
+        try establishSocks5Tunnel(&sr.interface, &sw.interface, proxy, target_host, target_port);
+    } else {
+        var conn_req: std.ArrayList(u8) = .empty;
+        defer conn_req.deinit(gpa);
+        try conn_req.print(gpa, "CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\nUser-Agent: 7mex-cli/1.4.3\r\nProxy-Connection: Keep-Alive\r\n", .{
+            target_host, target_port, target_host, target_port,
+        });
+        if (proxy.basic_auth_hdr) |ba| {
+            try conn_req.print(gpa, "Proxy-Authorization: {s}\r\n", .{ba});
+        }
+        try conn_req.appendSlice(gpa, "\r\n");
+        try sw.interface.writeAll(conn_req.items);
+        try sw.interface.flush();
+
+        const connect_hdr = try readHttpHeadersUntilDoubleCrlf(gpa, &sr.interface, 16384);
+        defer gpa.free(connect_hdr);
+        const connect_status = try parseHttpStatus(connect_hdr);
+        if (connect_status == 407) return error.ProxyAuthRequired;
+        if (connect_status != 200) return error.ProxyConnectRejected;
+    }
+
+    // Format inner HTTP/1.1 request over the established tunnel
+    try req_buf.print(gpa, "{s} {s} HTTP/1.1\r\n", .{ m_str, path_query });
+    if ((is_https and target_port != 443) or (!is_https and target_port != 80)) {
+        try req_buf.print(gpa, "Host: {s}:{d}\r\n", .{ target_host, target_port });
+    } else {
+        try req_buf.print(gpa, "Host: {s}\r\n", .{target_host});
+    }
+    try req_buf.appendSlice(gpa, "User-Agent: 7mex-cli/1.4.3\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+    if (method == .POST) {
+        try req_buf.print(gpa, "Content-Type: application/json\r\nContent-Length: {d}\r\n", .{body.len});
+    }
+    for (extra_hdrs) |h| {
+        try req_buf.print(gpa, "{s}: {s}\r\n", .{ h.name, h.value });
+    }
+    try req_buf.appendSlice(gpa, "\r\n");
+    if (method == .POST and body.len > 0) try req_buf.appendSlice(gpa, body);
+
+    if (!is_https) {
+        // Plain HTTP over SOCKS5 tunnel
+        try sw.interface.writeAll(req_buf.items);
+        try sw.interface.flush();
+        return readHttpResponseFromReader(gpa, &sr.interface);
+    }
+
+    // Upgrade tunnel to verified TLS 1.2/1.3 (loading OS CAs + SSL_CERT_FILE / REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE!)
+    const now = std.Io.Clock.real.now(io);
+    var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+    defer ca_bundle.deinit(gpa);
+    loadCaBundleWithEnv(&ca_bundle, gpa, io, now);
+    var ca_lock: std.Io.RwLock = .init;
+
+    const tls_rbuf = try gpa.alloc(u8, tls_min + 8192);
+    defer gpa.free(tls_rbuf);
+    const tls_wbuf = try gpa.alloc(u8, tls_min);
+    defer gpa.free(tls_wbuf);
+
+    var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+    io.random(&entropy);
+
+    var tls_cli = try std.crypto.tls.Client.init(&sr.interface, &sw.interface, .{
+        .host = .{ .explicit = target_host },
+        .ca = .{ .bundle = .{
+            .gpa = gpa,
+            .io = io,
+            .lock = &ca_lock,
+            .bundle = &ca_bundle,
+        } },
+        .read_buffer = tls_rbuf,
+        .write_buffer = tls_wbuf,
+        .entropy = &entropy,
+        .realtime_now = now,
+        .allow_truncation_attacks = true,
+    });
+
+    try tls_cli.writer.writeAll(req_buf.items);
+    try tls_cli.writer.flush();
+    try sw.interface.flush();
+
+    return readHttpResponseFromReader(gpa, &tls_cli.reader);
+}
+
 fn signedFetchWithClient(
     http_cli: *std.http.Client,
     gpa: std.mem.Allocator,
@@ -198,6 +763,19 @@ fn signedFetchWithClient(
             nh += 1;
         }
 
+        // Check HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / MEX_PROXY (+ NO_PROXY)
+        if (std.Uri.parse(full_url)) |parsed_uri| {
+            var hbuf: [std.Io.net.HostName.max_len]u8 = undefined;
+            if (std.Io.net.HostName.fromUri(parsed_uri, &hbuf)) |thn| {
+                const is_https = std.ascii.eqlIgnoreCase(parsed_uri.scheme, "https");
+                if (resolveProxyEnv(is_https, thn.bytes)) |proxy_env| {
+                    return fetchViaProxy(gpa, io, proxy_env, full_url, method, body, extra_hdrs[0..nh]);
+                }
+            } else |_| {}
+        } else |_| {}
+
+        configureDirectClientCaFromEnv(http_cli, gpa, io);
+
         var resp_buf: [262144]u8 = undefined;
         var writer = std.Io.Writer.fixed(&resp_buf);
         const res = http_cli.fetch(.{
@@ -209,7 +787,7 @@ fn signedFetchWithClient(
             .headers = .{
                 .content_type = if (method == .POST) .{ .override = "application/json" } else .default,
                 .accept_encoding = .{ .override = "identity" },
-                .user_agent = .{ .override = "7mex-cli/1.4.2" },
+                .user_agent = .{ .override = "7mex-cli/1.4.3" },
             },
             .extra_headers = extra_hdrs[0..nh],
         }) catch |err| {
@@ -390,7 +968,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, sub, "version") or std.mem.eql(u8, sub, "--version")) {
-        writeStdout("7mex-cli 1.4.2\n");
+        writeStdout("7mex-cli 1.4.3\n");
         return;
     }
     // Support both `7mex trade <subcmd> ...` and `7mex <subcmd> ...`
@@ -657,47 +1235,47 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         }
         if (dry_run) {
+            // Execute server-side dry-run via POST /api/order {"dry_run":true} (validates real guardrails & effective_im_bps!)
+            const dr_body = try std.fmt.allocPrint(
+                gpa,
+                "{{\"market\":{d},\"side\":{d},\"price\":{d},\"lots\":{d},\"flags\":{d},\"is_spot\":{s},\"cid\":{d},\"dry_run\":true}}",
+                .{ market, side, price, lots, flags, if (is_spot) "true" else "false", cid },
+            );
+            defer gpa.free(dr_body);
+            const dr_r = try signedFetch(gpa, io, gateway, api_key, api_secret, .POST, "/api/order", "", dr_body);
+            defer gpa.free(dr_r.body);
             const acc_r = try signedFetch(gpa, io, gateway, api_key, api_secret, .GET, "/api/account", "", "");
             defer gpa.free(acc_r.body);
             var qbuf: [64]u8 = undefined;
             const q = std.fmt.bufPrint(&qbuf, "market={d}&depth=1&spot={d}", .{ market, @intFromBool(is_spot) }) catch unreachable;
             const bk_r = try signedFetch(gpa, io, gateway, null, null, .GET, "/api/book", q, "");
             defer gpa.free(bk_r.body);
-            var would_succeed = true;
+
+            var would_succeed = dr_r.status < 400;
             var warning_json: []const u8 = "null";
-            var ref_px: i128 = @intCast(price);
-            if (ref_px == 0) {
-                if (std.json.parseFromSlice(std.json.Value, gpa, bk_r.body, .{})) |bp| {
-                    defer bp.deinit();
-                    if (bp.value == .object) ref_px = jsonGetI128(bp.value.object, "mark");
-                } else |_| {}
-            }
-            if (std.json.parseFromSlice(std.json.Value, gpa, acc_r.body, .{})) |ap| {
-                defer ap.deinit();
-                if (ap.value == .object) {
-                    const exists = if (ap.value.object.get("exists")) |ev| (ev == .bool and ev.bool) else false;
-                    const avail = jsonGetI128(ap.value.object, "available");
-                    const is_ro = (flags & 4) != 0;
-                    if (!exists) {
-                        would_succeed = false;
-                        warning_json = "\"sub_account_not_funded: Agent sub-account has $0 balance. Fund this Agent from Main Vault first.\"";
-                    } else if (!is_ro and avail <= 0) {
-                        would_succeed = false;
-                        warning_json = "\"insufficient_available_margin: Available margin is $0.00.\"";
-                    } else if (!is_ro and ref_px > 0) {
-                        const im_bps: i128 = switch (market) {
-                            0 => 250,
-                            1 => 400,
-                            else => 500,
-                        };
-                        const est_req = ref_px * @as(i128, @intCast(lots)) * (im_bps + 5);
-                        if (est_req > avail) {
+            var warn_alloc: ?[]u8 = null;
+            defer if (warn_alloc) |w| gpa.free(w);
+            if (std.json.parseFromSlice(std.json.Value, gpa, dr_r.body, .{})) |dp| {
+                defer dp.deinit();
+                if (dp.value == .object) {
+                    if (dp.value.object.get("would_succeed")) |ws| {
+                        if (ws == .bool) would_succeed = ws.bool;
+                    }
+                    if (dp.value.object.get("warning")) |wv| {
+                        if (wv == .string and wv.string.len > 0) {
+                            warn_alloc = try std.fmt.allocPrint(gpa, "\"{s}\"", .{wv.string});
+                            warning_json = warn_alloc.?;
+                        }
+                    } else if (dp.value.object.get("error")) |ev| {
+                        if (ev == .string and ev.string.len > 0) {
                             would_succeed = false;
-                            warning_json = "\"insufficient_available_margin: Estimated required margin exceeds available balance.\"";
+                            warn_alloc = try std.fmt.allocPrint(gpa, "\"{s}\"", .{ev.string});
+                            warning_json = warn_alloc.?;
                         }
                     }
                 }
             } else |_| {}
+
             const out = try std.fmt.allocPrint(
                 gpa,
                 "{{\"dry_run\":true,\"would_succeed\":{s},\"warning\":{s},\"market\":{d},\"side\":{d},\"price\":{d},\"lots\":\"{d}\",\"flags\":{d},\"cid\":\"{d}\",\"book\":{s},\"account\":{s}}}\n",
@@ -1455,7 +2033,7 @@ fn runMcpStdioServer(
             defer out.deinit(gpa);
             try out.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
             try appendJsonId(&out, gpa, id_val);
-            try out.appendSlice(gpa, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"7mex\",\"version\":\"1.4.2\"}}}\n");
+            try out.appendSlice(gpa, ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"7mex\",\"version\":\"1.4.3\"}}}\n");
             writeStdout(out.items);
             continue;
         }
