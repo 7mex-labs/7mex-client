@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+.env
+*.env
+.DS_Store

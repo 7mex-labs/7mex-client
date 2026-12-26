@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sevenmex"
+version = "1.4.1"
+description = "Zero-dependency Python SDK for 7MEX — The Agentic Perp Exchange"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["7mex", "perpetuals", "trading", "ai-agents", "arbitrum"]
+
+[project.urls]
+Homepage = "https://7mex.ai"
+Documentation = "https://7mex.ai/docs"
+Repository = "https://github.com/8rf5rm5g98-code/7mex-client"
+
+[tool.setuptools]
+py-modules = ["sevenmex"]

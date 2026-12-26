@@ -1,0 +1,12 @@
+{
+  "name": "@7mex/sdk",
+  "version": "1.4.1",
+  "description": "Zero-dependency TypeScript SDK for 7MEX — The Agentic Perp Exchange",
+  "type": "module",
+  "main": "index.ts",
+  "types": "index.ts",
+  "license": "MIT",
+  "homepage": "https://7mex.ai",
+  "repository": "https://github.com/8rf5rm5g98-code/7mex-client",
+  "keywords": ["7mex", "perpetuals", "ai-agents", "mcp", "arbitrum"]
+}
